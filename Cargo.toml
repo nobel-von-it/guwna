@@ -1,5 +1,5 @@
 [dependencies]
-bevy_rapier2d = { git = "https://github.com/dimforge/bevy_rapier.git", branch = "master", features = ["debug-render-2d"] }
+avian2d = "0.4.1"
 rand = "0.9.2"
 [dependencies.bevy]
 features = ["dynamic_linking"]

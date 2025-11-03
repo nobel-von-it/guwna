@@ -1,6 +1,7 @@
 use rand::Rng;
 use std::hint::unreachable_unchecked;
 
+use avian2d::prelude::*;
 use bevy::{
     audio::Volume,
     log::{self, LogPlugin},
@@ -32,9 +33,21 @@ const CAMERA_SCALE_STEP: f32 = 1.02;
 const SPAWN_RADIUS_LR: f32 = TILE_SCALE * TILE_SIZE as f32 * 10.;
 const SPAWN_RADIUS_TB: f32 = TILE_SCALE * TILE_SIZE as f32 * 7.;
 const ENEMY_PER_WAVE: u32 = 10;
+
+const PLAYER_SPRITE_SCALE: f32 = 4.;
 const PLAYER_SPEED: f32 = 200.;
+const PLAYER_COLLIDER_RADIUS: f32 = 3.5;
+const PLAYER_COLLISION_LAYER: u32 = 0;
 
 const CHICKEN_SPEED: f32 = 100.;
+const CHICKEN_COLLIDER_RADIUS: f32 = 3.;
+const CHICKEN_COLLISION_LAYER: u32 = 1;
+
+const BULLET_COLLIDER_RADIUS: f32 = 0.5;
+const BULLET_COLLISION_LAYER: u32 = 2;
+
+const EXP_COLLIDER_RADIUS: f32 = 1.;
+const EXP_COLLISION_LAYER: u32 = 3;
 
 #[derive(Resource)]
 struct MusicPlayer {
@@ -72,6 +85,29 @@ enum MainMenuButton {
 #[derive(Component)]
 struct Player;
 
+#[derive(Component)]
+struct RangeWeapon {
+    fire_timer: Timer,
+    damage: f32,
+    projectile_speed: f32,
+    range: f32,
+}
+
+#[derive(Component)]
+struct Projectile {
+    onwer: Entity,
+    damage: f32,
+}
+
+#[derive(Component, Deref, DerefMut)]
+struct ProjectileLifetime(Timer);
+
+#[derive(Component)]
+struct Health {
+    current: f32,
+    max: f32,
+}
+
 #[derive(Component, Default, Clone)]
 struct AnimationIndices {
     first: usize,
@@ -90,9 +126,12 @@ struct SpawnTimer(Timer);
 #[derive(Component)]
 struct Chicken;
 
+#[derive(Component)]
+struct Experience(u32);
+
 fn main() {
     App::new()
-        .add_plugins(
+        .add_plugins((
             DefaultPlugins
                 .set(WindowPlugin {
                     primary_window: Some(Window {
@@ -108,14 +147,19 @@ fn main() {
                     level: log::Level::INFO,
                     ..default()
                 }),
-        )
+            PhysicsPlugins::default(),
+            PhysicsDebugPlugin,
+        ))
         .insert_resource(ClearColor(BACKGROUND_COLOR))
         .init_state::<GameState>()
         .add_systems(Startup, setup_menu)
         .add_systems(Update, button_menu_system.run_if(in_state(GameState::Menu)))
         .add_systems(
             OnEnter(GameState::Game),
-            (clean_menu, setup_game.after(clean_menu)),
+            (
+                clean_menu,
+                (setup_player, setup_map, setup_top_ui, setup_game_camera).after(clean_menu),
+            ),
         )
         .add_systems(
             Update,
@@ -124,6 +168,9 @@ fn main() {
                 player_movement,
                 chicken_movement,
                 chicken_spawner,
+                shooting_system,
+                shooting_damage_system.after(shooting_system),
+                check_projectile_lifetime.after(shooting_system),
                 camera_follow,
                 camera_zoom_handle,
                 update_top_ui
@@ -262,74 +309,15 @@ fn clean_menu(mut commands: Commands, main_menu: Query<Entity, With<Name>>) {
     }
 }
 
-fn setup_game(
+fn setup_game_camera(mut commands: Commands) {
+    commands.spawn((Camera2d, Transform::from_xyz(0., 0., 999.)));
+}
+
+fn setup_map(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     mut texture_atlas_layouts: ResMut<Assets<TextureAtlasLayout>>,
 ) {
-    let player_texture = asset_server
-        .load("Sprout Lands - Sprites - Basic pack/Characters/Basic Charakter Spritesheet.png");
-    let player_layout =
-        // TextureAtlasLayout::from_grid(UVec2::splat(16), 4, 4, Some(UVec2::splat(16)), None);
-        TextureAtlasLayout::from_grid(UVec2::splat(48), 4, 4, None, None);
-    let player_atlas_layout = texture_atlas_layouts.add(player_layout);
-
-    let animation_indices = AnimationIndices::default();
-
-    commands.spawn((Camera2d, Transform::from_xyz(0., 0., 999.)));
-
-    commands.spawn((
-        Name::new("top_ui"),
-        Node {
-            top: px(20),
-            left: px(20),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Start,
-            flex_direction: FlexDirection::Column,
-            ..default()
-        },
-        children![
-            (
-                Text::new("position:"),
-                Name::new("pos_ui"),
-                TextFont {
-                    font_size: 15.,
-                    ..default()
-                },
-            ),
-            (
-                Text::new("zoom:"),
-                Name::new("zoom_ui"),
-                TextFont {
-                    font_size: 13.,
-                    ..default()
-                },
-            )
-        ],
-    ));
-
-    commands.spawn((
-        Sprite::from_atlas_image(
-            player_texture,
-            TextureAtlas {
-                layout: player_atlas_layout,
-                index: animation_indices.first,
-            },
-        ),
-        Transform {
-            translation: Vec3::new(
-                (LEVEL_1_WIDTH as f32 / 2.) * TILE_SCALE * TILE_SIZE as f32,
-                (LEVEL_1_HEIGHT as f32 / 2.) * TILE_SCALE * TILE_SIZE as f32,
-                1.,
-            ),
-            scale: Vec3::splat(4.),
-            ..default()
-        },
-        animation_indices,
-        Player,
-        AnimationTimer(Timer::from_seconds(0.15, TimerMode::Repeating)),
-    ));
-
     let tile_texture = asset_server.load("Sprout Lands - Sprites - Basic pack/Tilesets/Grass.png");
     let tile_layout = TextureAtlasLayout::from_grid(UVec2::splat(TILE_SIZE), 11, 7, None, None);
     let tile_atlas_layout = texture_atlas_layouts.add(tile_layout);
@@ -397,10 +385,96 @@ fn setup_game(
     ));
 }
 
+fn setup_player(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut texture_atlas_layouts: ResMut<Assets<TextureAtlasLayout>>,
+) {
+    let player_texture = asset_server
+        .load("Sprout Lands - Sprites - Basic pack/Characters/Basic Charakter Spritesheet.png");
+    let player_layout =
+        // TextureAtlasLayout::from_grid(UVec2::splat(16), 4, 4, Some(UVec2::splat(16)), None);
+        TextureAtlasLayout::from_grid(UVec2::splat(48), 4, 4, None, None);
+    let player_atlas_layout = texture_atlas_layouts.add(player_layout);
+
+    let animation_indices = AnimationIndices::default();
+
+    commands.spawn((
+        Player,
+        Sprite::from_atlas_image(
+            player_texture,
+            TextureAtlas {
+                layout: player_atlas_layout,
+                index: animation_indices.first,
+            },
+        ),
+        Transform {
+            translation: Vec3::new(
+                (LEVEL_1_WIDTH as f32 / 2.) * TILE_SCALE * TILE_SIZE as f32,
+                (LEVEL_1_HEIGHT as f32 / 2.) * TILE_SCALE * TILE_SIZE as f32,
+                1.,
+            ),
+            scale: Vec3::splat(PLAYER_SPRITE_SCALE),
+            ..default()
+        },
+        animation_indices,
+        AnimationTimer(Timer::from_seconds(0.15, TimerMode::Repeating)),
+        RigidBody::Kinematic,
+        Collider::circle(PLAYER_COLLIDER_RADIUS),
+        Sensor,
+        CollisionLayers::new(
+            LayerMask(1 << PLAYER_COLLISION_LAYER),
+            LayerMask(1 << CHICKEN_COLLISION_LAYER),
+        ),
+        children![(
+            RangeWeapon {
+                fire_timer: Timer::from_seconds(0.5, TimerMode::Repeating),
+                damage: 7.,
+                projectile_speed: 800.,
+                range: 500.,
+            },
+            Name::new("pistol")
+        )],
+    ));
+}
+
+fn setup_top_ui(mut commands: Commands, asset_server: Res<AssetServer>) {
+    let font = asset_server.load("fonts/unifont-17.0.02.otf");
+    commands.spawn((
+        Name::new("top_ui"),
+        Node {
+            top: px(20),
+            left: px(20),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Start,
+            flex_direction: FlexDirection::Column,
+            ..default()
+        },
+        children![
+            top_ui_text("position:", "pos_ui", &font),
+            top_ui_text("zoom:", "zoom_ui", &font),
+            top_ui_text("enemies count:", "enemies_count_ui", &font)
+        ],
+    ));
+}
+
+fn top_ui_text<'a>(label: &'a str, name: &'a str, font: &Handle<Font>) -> impl Bundle + 'a {
+    (
+        Text::new(label),
+        Name::new(name.to_string()),
+        TextFont {
+            font: font.clone(),
+            font_size: 13.,
+            ..default()
+        },
+    )
+}
+
 fn update_top_ui(
     top_ui_query: Query<(&Name, &Children), (Without<Button>, With<Node>)>,
     player_position: Single<&Transform, With<Player>>,
     camera_transform: Single<&Transform, With<Camera2d>>,
+    chicken_query: Query<&Transform, (With<Chicken>, Without<Player>)>,
     mut text_query: Query<(&mut Text, &Name)>,
 ) {
     for (name, children) in top_ui_query {
@@ -418,6 +492,9 @@ fn update_top_ui(
                     )
                 }
                 "zoom_ui" => text.0 = format!("zoom: [{:.2}]", camera_transform.scale.x),
+                "enemies_count_ui" => {
+                    text.0 = format!("enemies count: [{}]", chicken_query.count())
+                }
                 _ => {}
             }
         }
@@ -463,7 +540,7 @@ fn player_movement(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut query: Query<
         (
-            &mut Transform,
+            &mut LinearVelocity,
             &mut AnimationIndices,
             &mut AnimationTimer,
             &mut Sprite,
@@ -471,7 +548,7 @@ fn player_movement(
         With<Player>,
     >,
 ) {
-    for (mut transform, mut indices, mut timer, mut sprite) in &mut query {
+    for (mut velocity, mut indices, mut timer, mut sprite) in &mut query {
         let mut direction = Vec2::ZERO;
 
         for pressed in keyboard.get_pressed() {
@@ -493,20 +570,23 @@ fn player_movement(
         }
 
         if direction.length() > 0.0 {
-            if direction.x > 0. {
-                indices.first = 12;
-            } else if direction.x < 0. {
-                indices.first = 8;
-            } else if direction.y > 0. {
+            let normalized = direction.normalize();
+            *velocity = LinearVelocity(normalized * PLAYER_SPEED);
+            if normalized.x.abs() > normalized.y.abs() {
+                if normalized.x > 0. {
+                    indices.first = 12;
+                } else {
+                    indices.first = 8;
+                }
+            } else if normalized.y > 0. {
                 indices.first = 4;
-            } else if direction.y < 0. {
+            } else {
                 indices.first = 0;
             }
-            transform.translation +=
-                (direction.normalize() * PLAYER_SPEED * time.delta_secs()).extend(0.0);
             indices.last = indices.first + 3;
             timer.unpause();
         } else {
+            *velocity = LinearVelocity(Vec2::ZERO);
             timer.pause();
             if let Some(atlas) = &mut sprite.texture_atlas {
                 atlas.index = indices.first;
@@ -582,6 +662,10 @@ fn chicken_spawner(
 
             commands.spawn((
                 Chicken,
+                Health {
+                    max: 10.0,
+                    current: 10.0,
+                },
                 Sprite::from_atlas_image(
                     chicken_texture.clone(),
                     TextureAtlas {
@@ -591,11 +675,23 @@ fn chicken_spawner(
                 ),
                 Transform {
                     translation: spwn_pos,
-                    scale: Vec3::splat(4.),
+                    scale: Vec3::splat(PLAYER_SPRITE_SCALE),
                     ..default()
                 },
                 animation_indices.clone(),
                 AnimationTimer(Timer::from_seconds(0.15, TimerMode::Repeating)),
+                RigidBody::Dynamic,
+                Collider::circle(CHICKEN_COLLIDER_RADIUS),
+                CollisionLayers::new(
+                    LayerMask(1 << CHICKEN_COLLISION_LAYER),
+                    LayerMask(
+                        (1 << PLAYER_COLLISION_LAYER)
+                            | (1 << CHICKEN_COLLISION_LAYER)
+                            | (1 << BULLET_COLLISION_LAYER),
+                    ),
+                ),
+                LockedAxes::ROTATION_LOCKED,
+                CollisionEventsEnabled,
             ));
         }
     }
@@ -605,37 +701,158 @@ fn chicken_movement(
     time: Res<Time>,
     mut chicken_query: Query<
         (
-            &mut Transform,
+            &Transform,
             &mut Sprite,
             &mut AnimationIndices,
             &mut AnimationTimer,
+            &mut LinearVelocity,
         ),
         (With<Chicken>, Without<Player>),
     >,
     player_transform: Single<&Transform, (With<Player>, Without<Chicken>)>,
 ) {
-    for (mut transform, mut sprite, mut indices, mut timer) in &mut chicken_query {
-        let direction = Vec2::new(
-            player_transform.translation.x - transform.translation.x,
-            player_transform.translation.y - transform.translation.y,
-        );
+    for (transform, mut sprite, mut indices, mut timer, mut velocity) in &mut chicken_query {
+        let direction = player_transform.translation.truncate() - transform.translation.truncate();
 
         if direction.length() > 0.0 {
+            let direction_n = direction.normalize();
+            *velocity = LinearVelocity(direction_n * CHICKEN_SPEED);
+
             indices.first = 4;
             indices.last = indices.first + 3;
-            if direction.x > 0. {
-                sprite.flip_x = false;
-            } else if direction.x < 0. {
-                sprite.flip_x = true;
-            }
-            transform.translation +=
-                (direction.normalize() * CHICKEN_SPEED * time.delta_secs()).extend(0.0);
+
+            sprite.flip_x = direction_n.x <= 0.;
+
             timer.unpause();
         } else {
+            *velocity = LinearVelocity(Vec2::ZERO);
             timer.pause();
             if let Some(atlas) = &mut sprite.texture_atlas {
                 atlas.index = indices.first;
             }
         }
+    }
+}
+
+fn shooting_system(
+    mut commands: Commands,
+    time: Res<Time>,
+    player: Single<(Entity, &GlobalTransform), (With<Player>, Without<Chicken>)>,
+    chicken_query: Query<(Entity, &GlobalTransform), (With<Chicken>, Without<Player>)>,
+    mut weapon_query: Query<(&mut RangeWeapon, &ChildOf), With<RangeWeapon>>,
+    asset_server: Res<AssetServer>,
+) {
+    let player_pos = player.1.translation().truncate();
+
+    for (mut weapon, parent) in &mut weapon_query {
+        if parent.0 != player.0 {
+            continue;
+        }
+        weapon.fire_timer.tick(time.delta());
+        if !weapon.fire_timer.just_finished() {
+            continue;
+        }
+
+        let mut nearest: Option<(Entity, f32)> = None;
+        for (entity, gt) in &chicken_query {
+            let dist = player_pos.distance(gt.translation().truncate());
+            if dist <= weapon.range && (nearest.is_none() || dist < nearest.unwrap().1) {
+                nearest = Some((entity, dist));
+            }
+        }
+
+        let Some((target_entity, _)) = nearest else {
+            continue;
+        };
+
+        let target_pos = chicken_query
+            .get(target_entity)
+            .unwrap()
+            .1
+            .translation()
+            .truncate();
+        let direction = (target_pos - player_pos).normalize();
+
+        let projectile_pos = player_pos + direction * 5.;
+
+        let bullet_image = asset_server.load("weapons/bullet-4x4.png");
+        commands.spawn((
+            Sprite::from_image(bullet_image),
+            Transform::from_translation(projectile_pos.extend(1.)).with_scale(Vec3::splat(3.)),
+            RigidBody::Dynamic,
+            Collider::circle(BULLET_COLLIDER_RADIUS),
+            LinearVelocity(direction * weapon.projectile_speed),
+            CollisionLayers::new(
+                LayerMask(1 << BULLET_COLLISION_LAYER),
+                LayerMask(1 << CHICKEN_COLLISION_LAYER),
+            ),
+            Projectile {
+                onwer: player.0,
+                damage: weapon.damage,
+            },
+            ProjectileLifetime(Timer::from_seconds(3., TimerMode::Once)),
+            CollisionEventsEnabled,
+        ));
+    }
+}
+
+fn check_projectile_lifetime(
+    mut commands: Commands,
+    mut projectile_query: Query<(Entity, &mut ProjectileLifetime), With<Projectile>>,
+    time: Res<Time>,
+) {
+    for (e, mut lt) in &mut projectile_query {
+        lt.tick(time.delta());
+        if lt.just_finished() {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
+fn shooting_damage_system(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut collision_events: MessageReader<CollisionStart>,
+    projectile_query: Query<(Entity, &Projectile)>,
+    mut chicken_query: Query<(&mut Health, &GlobalTransform), With<Chicken>>,
+) {
+    for CollisionStart {
+        collider1,
+        collider2,
+        ..
+    } in collision_events.read()
+    {
+        log::info!("col1: {}", collider1);
+        log::info!("col2: {}", collider2);
+        let (pe, che) = if projectile_query.get(*collider1).is_ok() {
+            (*collider1, *collider2)
+        } else if projectile_query.get(*collider2).is_ok() {
+            (*collider2, *collider1)
+        } else {
+            continue;
+        };
+
+        if let Ok((mut health, gt)) = chicken_query.get_mut(che)
+            && let Ok((_, proj)) = projectile_query.get(pe)
+        {
+            health.current -= proj.damage;
+            if health.current <= 0. {
+                commands.entity(che).despawn();
+                let exp_image = asset_server.load("weapons/bullet-4x4.png");
+                commands.spawn((
+                    Experience(1),
+                    Sprite::from_image(exp_image),
+                    Transform::from_translation(gt.translation()).with_scale(Vec3::splat(4.)),
+                    RigidBody::Dynamic,
+                    Collider::circle(3.),
+                    CollisionLayers::new(
+                        LayerMask(1 << EXP_COLLISION_LAYER),
+                        LayerMask(1 << PLAYER_COLLISION_LAYER),
+                    ),
+                    CollisionEventsEnabled,
+                ));
+            }
+        }
+        commands.entity(pe).despawn();
     }
 }
