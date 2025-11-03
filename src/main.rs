@@ -2,6 +2,7 @@ use rand::Rng;
 use std::hint::unreachable_unchecked;
 
 use bevy::{
+    audio::Volume,
     log::{self, LogPlugin},
     prelude::*,
     window::WindowResolution,
@@ -12,8 +13,6 @@ const HOVERED_BUTTON: Color = Color::srgb(0.22, 0.22, 0.28);
 const PRESSED_BUTTON: Color = Color::srgb(0.45, 0.75, 0.45);
 
 const BACKGROUND_COLOR: Color = Color::srgb(0.05, 0.05, 0.07);
-
-const SPEED: f32 = 200.;
 
 const LEVEL_1_WIDTH: u32 = 500;
 const LEVEL_1_HEIGHT: u32 = 500;
@@ -29,6 +28,23 @@ const CAMERA_BOTTOM_BOUND: f32 = 0.;
 const CAMERA_SCALE_MIN: f32 = 1.;
 const CAMERA_SCALE_MAX: f32 = 3.;
 const CAMERA_SCALE_STEP: f32 = 1.02;
+
+const SPAWN_RADIUS_LR: f32 = TILE_SCALE * TILE_SIZE as f32 * 10.;
+const SPAWN_RADIUS_TB: f32 = TILE_SCALE * TILE_SIZE as f32 * 7.;
+const ENEMY_PER_WAVE: u32 = 10;
+const PLAYER_SPEED: f32 = 200.;
+
+const CHICKEN_SPEED: f32 = 100.;
+
+#[derive(Resource)]
+struct MusicPlayer {
+    track_list: Vec<Handle<AudioSource>>,
+}
+impl MusicPlayer {
+    fn new(track_list: Vec<Handle<AudioSource>>) -> Self {
+        Self { track_list }
+    }
+}
 
 #[derive(Resource)]
 struct LevelBounds {
@@ -56,7 +72,7 @@ enum MainMenuButton {
 #[derive(Component)]
 struct Player;
 
-#[derive(Component, Default)]
+#[derive(Component, Default, Clone)]
 struct AnimationIndices {
     first: usize,
     last: usize,
@@ -64,6 +80,15 @@ struct AnimationIndices {
 
 #[derive(Component, Deref, DerefMut)]
 struct AnimationTimer(Timer);
+
+#[derive(Component)]
+struct Spawner;
+
+#[derive(Component, Deref, DerefMut)]
+struct SpawnTimer(Timer);
+
+#[derive(Component)]
+struct Chicken;
 
 fn main() {
     App::new()
@@ -97,6 +122,8 @@ fn main() {
             (
                 animate_sprite,
                 player_movement,
+                chicken_movement,
+                chicken_spawner,
                 camera_follow,
                 camera_zoom_handle,
                 update_top_ui
@@ -131,6 +158,19 @@ fn setup_menu(mut commands: Commands, asset_server: Res<AssetServer>) {
             menu_button("Достижения", &font, MainMenuButton::Achievments),
             menu_button("Выход", &font, MainMenuButton::Exit),
         ],
+    ));
+
+    let track1 = asset_server.load("music/ost/menu_ost.ogg");
+    let mp = MusicPlayer::new(vec![track1]);
+    // commands.insert_resource(mp);
+
+    commands.spawn((
+        AudioPlayer(mp.track_list.first().unwrap().clone()),
+        PlaybackSettings {
+            mode: bevy::audio::PlaybackMode::Loop,
+            volume: Volume::Decibels(-10.),
+            ..default()
+        },
     ));
 }
 
@@ -277,7 +317,11 @@ fn setup_game(
             },
         ),
         Transform {
-            translation: Vec3::new(0., 0., 1.),
+            translation: Vec3::new(
+                (LEVEL_1_WIDTH as f32 / 2.) * TILE_SCALE * TILE_SIZE as f32,
+                (LEVEL_1_HEIGHT as f32 / 2.) * TILE_SCALE * TILE_SIZE as f32,
+                1.,
+            ),
             scale: Vec3::splat(4.),
             ..default()
         },
@@ -346,6 +390,11 @@ fn setup_game(
         top: CAMERA_TOP_BOUND,
         bottom: CAMERA_BOTTOM_BOUND,
     });
+
+    commands.spawn((
+        Spawner,
+        SpawnTimer(Timer::from_seconds(2., TimerMode::Repeating)),
+    ));
 }
 
 fn update_top_ui(
@@ -377,9 +426,11 @@ fn update_top_ui(
 
 fn animate_sprite(
     time: Res<Time>,
-    mut query: Query<(&AnimationIndices, &mut AnimationTimer, &mut Sprite), With<Player>>,
+    // mut player_query: Query<(&AnimationIndices, &mut AnimationTimer, &mut Sprite), With<Player>>,
+    // mut chicken_query: Query<(&AnimationIndices, &mut AnimationTimer, &mut Sprite), With<Chiken>>,
+    mut animation_query: Query<(&AnimationIndices, &mut AnimationTimer, &mut Sprite)>,
 ) {
-    for (indices, mut timer, mut sprite) in &mut query {
+    for (indices, mut timer, mut sprite) in &mut animation_query {
         timer.tick(time.delta());
         if timer.just_finished()
             && let Some(atlas) = &mut sprite.texture_atlas
@@ -423,34 +474,37 @@ fn player_movement(
     for (mut transform, mut indices, mut timer, mut sprite) in &mut query {
         let mut direction = Vec2::ZERO;
 
-        let mut indices_offset = 4;
         for pressed in keyboard.get_pressed() {
             match *pressed {
                 KeyCode::KeyS => {
                     direction.y -= 1.0;
-                    indices_offset = 0;
                 }
                 KeyCode::KeyW => {
                     direction.y += 1.0;
-                    indices_offset *= 1;
                 }
                 KeyCode::KeyA => {
                     direction.x -= 1.0;
-                    indices_offset *= 2;
                 }
                 KeyCode::KeyD => {
                     direction.x += 1.0;
-                    indices_offset *= 3;
                 }
                 _ => {}
             }
         }
 
         if direction.length() > 0.0 {
+            if direction.x > 0. {
+                indices.first = 12;
+            } else if direction.x < 0. {
+                indices.first = 8;
+            } else if direction.y > 0. {
+                indices.first = 4;
+            } else if direction.y < 0. {
+                indices.first = 0;
+            }
             transform.translation +=
-                (direction.normalize() * SPEED * time.delta_secs()).extend(0.0);
-            indices.first = indices_offset;
-            indices.last = indices_offset + 3;
+                (direction.normalize() * PLAYER_SPEED * time.delta_secs()).extend(0.0);
+            indices.last = indices.first + 3;
             timer.unpause();
         } else {
             timer.pause();
@@ -499,4 +553,89 @@ fn camera_follow(
         .translation
         .y
         .clamp(level_bounds.bottom, level_bounds.top);
+}
+
+fn chicken_spawner(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut spawner_timer: Single<&mut SpawnTimer, With<Spawner>>,
+    player_transform: Single<&Transform, With<Player>>,
+    asset_server: Res<AssetServer>,
+    mut texture_atlas_layouts: ResMut<Assets<TextureAtlasLayout>>,
+) {
+    spawner_timer.tick(time.delta());
+
+    if spawner_timer.just_finished() {
+        let chicken_texture = asset_server
+            .load("Sprout Lands - Sprites - Basic pack/Characters/Free Chicken Sprites.png");
+        let chicken_layout = TextureAtlasLayout::from_grid(UVec2::splat(16), 4, 2, None, None);
+        let chicken_atlas_layout = texture_atlas_layouts.add(chicken_layout);
+
+        let animation_indices = AnimationIndices::default();
+        let mut rng = rand::rng();
+
+        for _ in 0..ENEMY_PER_WAVE {
+            let angle = rng.random_range(0.0..std::f32::consts::TAU);
+            let offset = Vec2::new(SPAWN_RADIUS_LR * angle.cos(), SPAWN_RADIUS_TB * angle.sin());
+
+            let spwn_pos = player_transform.translation + offset.extend(1.);
+
+            commands.spawn((
+                Chicken,
+                Sprite::from_atlas_image(
+                    chicken_texture.clone(),
+                    TextureAtlas {
+                        layout: chicken_atlas_layout.clone(),
+                        index: 0,
+                    },
+                ),
+                Transform {
+                    translation: spwn_pos,
+                    scale: Vec3::splat(4.),
+                    ..default()
+                },
+                animation_indices.clone(),
+                AnimationTimer(Timer::from_seconds(0.15, TimerMode::Repeating)),
+            ));
+        }
+    }
+}
+
+fn chicken_movement(
+    time: Res<Time>,
+    mut chicken_query: Query<
+        (
+            &mut Transform,
+            &mut Sprite,
+            &mut AnimationIndices,
+            &mut AnimationTimer,
+        ),
+        (With<Chicken>, Without<Player>),
+    >,
+    player_transform: Single<&Transform, (With<Player>, Without<Chicken>)>,
+) {
+    for (mut transform, mut sprite, mut indices, mut timer) in &mut chicken_query {
+        let direction = Vec2::new(
+            player_transform.translation.x - transform.translation.x,
+            player_transform.translation.y - transform.translation.y,
+        );
+
+        if direction.length() > 0.0 {
+            indices.first = 4;
+            indices.last = indices.first + 3;
+            if direction.x > 0. {
+                sprite.flip_x = false;
+            } else if direction.x < 0. {
+                sprite.flip_x = true;
+            }
+            transform.translation +=
+                (direction.normalize() * CHICKEN_SPEED * time.delta_secs()).extend(0.0);
+            timer.unpause();
+        } else {
+            timer.pause();
+            if let Some(atlas) = &mut sprite.texture_atlas {
+                atlas.index = indices.first;
+            }
+        }
+    }
 }
