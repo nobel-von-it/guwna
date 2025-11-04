@@ -1,10 +1,11 @@
+#![allow(clippy::type_complexity)]
+
 use rand::Rng;
 use std::hint::unreachable_unchecked;
 
 use avian2d::prelude::*;
 use bevy::{
     audio::Volume,
-    ecs::relationship::Relationship,
     log::{self, LogPlugin},
     prelude::*,
     window::WindowResolution,
@@ -53,6 +54,10 @@ const EXP_MAGNET_SPEED: f32 = 500.;
 const EXP_COLLIDER_RADIUS: f32 = 1.;
 const EXP_COLLISION_LAYER: u32 = 4;
 
+const LEVELING_X: f32 = 0.26;
+const LEVELING_BASE: f32 = 5.;
+const LEVELING_QUAD_FACTOR: f32 = 0.8;
+
 #[derive(Resource)]
 struct MusicPlayer {
     track_list: Vec<Handle<AudioSource>>,
@@ -90,10 +95,39 @@ enum MainMenuButton {
 struct Player;
 
 #[derive(Component)]
-struct PlayerExp(u64);
-impl PlayerExp {
+struct PlayerLevel {
+    level: u32,
+    total_exp: u64,
+    current_exp: u64,
+    exp_to_next_level: u64,
+}
+impl PlayerLevel {
     fn start() -> Self {
-        Self(0)
+        Self {
+            level: 1,
+            total_exp: 0,
+            current_exp: 0,
+            exp_to_next_level: 5,
+        }
+    }
+    fn calc_exp_to_next(&self, base: f32, quad_factor: f32) -> u64 {
+        let lvl = self.level as f32;
+        (base * lvl + quad_factor * lvl * lvl).round() as u64
+    }
+    fn try_to_next(&mut self, base: Option<f32>, quad_factor: Option<f32>) {
+        while self.current_exp >= self.exp_to_next_level {
+            self.current_exp -= self.exp_to_next_level;
+            self.level += 1;
+            self.exp_to_next_level = self.calc_exp_to_next(
+                base.unwrap_or(LEVELING_BASE),
+                quad_factor.unwrap_or(LEVELING_QUAD_FACTOR),
+            )
+        }
+    }
+    fn add(&mut self, val: u64, base: Option<f32>, quad_factor: Option<f32>) {
+        self.total_exp += val;
+        self.current_exp += val;
+        self.try_to_next(base, quad_factor);
     }
 }
 
@@ -428,7 +462,7 @@ fn setup_player(
 
     commands.spawn((
         Player,
-        PlayerExp::start(),
+        PlayerLevel::start(),
         Sprite::from_atlas_image(
             player_texture,
             TextureAtlas {
@@ -515,12 +549,16 @@ fn top_ui_text<'a>(label: &'a str, name: &'a str, font: &Handle<Font>) -> impl B
             font_size: 13.,
             ..default()
         },
+        TextShadow {
+            color: Color::BLACK,
+            offset: Vec2::new(1., 1.),
+        },
     )
 }
 
 fn update_top_ui(
     top_ui_query: Query<(&Name, &Children), (Without<Button>, With<Node>)>,
-    player_position: Single<(&Transform, &PlayerExp), With<Player>>,
+    player_position: Single<(&Transform, &PlayerLevel), With<Player>>,
     camera_transform: Single<&Transform, With<Camera2d>>,
     chicken_query: Query<&Transform, (With<Chicken>, Without<Player>)>,
     mut text_query: Query<(&mut Text, &Name)>,
@@ -543,7 +581,14 @@ fn update_top_ui(
                 "enemies_count_ui" => {
                     text.0 = format!("enemies count: [{}]", chicken_query.count())
                 }
-                "exp_ui" => text.0 = format!("exp: [{}]", player_position.1.0),
+                "exp_ui" => {
+                    text.0 = format!(
+                        "exp: [{}]/[{}] ({} to next)",
+                        player_position.1.level,
+                        player_position.1.total_exp,
+                        player_position.1.exp_to_next_level
+                    )
+                }
                 _ => {}
             }
         }
@@ -585,7 +630,6 @@ fn debug_info(
 }
 
 fn player_movement(
-    time: Res<Time>,
     keyboard: Res<ButtonInput<KeyCode>>,
     mut query: Query<
         (
@@ -747,7 +791,6 @@ fn chicken_spawner(
 }
 
 fn chicken_movement(
-    time: Res<Time>,
     mut chicken_query: Query<
         (
             &Transform,
@@ -935,7 +978,7 @@ fn check_pickup_collisions(
 fn pickup_gain_system(
     mut commands: Commands,
     mut collision_events: MessageReader<CollisionStart>,
-    mut player_exp: Single<&mut PlayerExp, With<Player>>,
+    mut player_exp: Single<&mut PlayerLevel, With<Player>>,
     player_collider: Single<Entity, With<EnemySensor>>,
     exp_query: Query<&Experience>,
 ) {
@@ -953,7 +996,7 @@ fn pickup_gain_system(
             continue;
         };
 
-        player_exp.0 += exp_query.get(expe).unwrap().0 as u64;
+        player_exp.add(exp_query.get(expe).unwrap().0 as u64, None, None);
         commands.entity(expe).despawn();
     }
 }
