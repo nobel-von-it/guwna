@@ -37,6 +37,7 @@ const SPAWN_RADIUS_TB: f32 = TILE_SCALE * TILE_SIZE as f32 * 7.;
 const ENEMY_PER_WAVE: u32 = 10;
 
 const PLAYER_SPRITE_SCALE: f32 = 4.;
+const PLAYER_SPRITE_SIZE: u32 = 16;
 const PLAYER_SPEED: f32 = 200.;
 const PLAYER_COLLIDER_RADIUS: f32 = 3.5;
 const PLAYER_COLLISION_LAYER: u32 = 0;
@@ -173,6 +174,11 @@ struct SpawnTimer(Timer);
 struct Chicken;
 
 #[derive(Component)]
+struct Damage {
+    damage: f32,
+}
+
+#[derive(Component)]
 struct Experience(u32);
 
 #[derive(Component)]
@@ -207,7 +213,6 @@ fn main() {
         ))
         .insert_resource(ClearColor(BACKGROUND_COLOR))
         .init_state::<GameState>()
-        .add_systems(Startup, setup_menu)
         .add_systems(Update, button_menu_system.run_if(in_state(GameState::Menu)))
         .add_systems(
             OnEnter(GameState::Game),
@@ -215,6 +220,10 @@ fn main() {
                 clean_menu,
                 (setup_player, setup_map, setup_top_ui, setup_game_camera).after(clean_menu),
             ),
+        )
+        .add_systems(
+            OnEnter(GameState::Menu),
+            (clean_game, setup_menu.after(clean_game)),
         )
         .add_systems(
             Update,
@@ -237,6 +246,8 @@ fn main() {
                 pickup_gain_system
                     .after(check_pickup_collisions)
                     .after(pickup_magnet_system),
+                player_damage_system,
+                player_health_bar_system.after(player_damage_system),
             )
                 .run_if(in_state(GameState::Game)),
         )
@@ -364,14 +375,28 @@ fn button_menu_system(
     }
 }
 
-fn clean_menu(mut commands: Commands, main_menu: Query<Entity, With<Name>>) {
-    for e in &main_menu {
-        commands.entity(e).despawn();
+fn clean_menu(mut commands: Commands, main_menu: Query<(Entity, &Name)>) {
+    for (e, name) in &main_menu {
+        if name.as_str().contains("MainMenu") {
+            commands.entity(e).despawn();
+        }
     }
 }
 
 fn setup_game_camera(mut commands: Commands) {
-    commands.spawn((Camera2d, Transform::from_xyz(0., 0., 999.)));
+    commands.spawn((
+        Camera2d,
+        Name::new("GameCamera"),
+        Transform::from_xyz(0., 0., 999.),
+    ));
+}
+
+fn clean_game(mut commands: Commands, game_query: Query<(Entity, &Name)>) {
+    for (e, name) in game_query {
+        if name.starts_with("Game") {
+            commands.entity(e).despawn();
+        }
+    }
 }
 
 fn setup_map(
@@ -409,6 +434,7 @@ fn setup_map(
             let pos_x = (x as f32) * TILE_SIZE as f32 * TILE_SCALE;
             let pos_y = (y as f32) * TILE_SIZE as f32 * TILE_SCALE;
             tilemap.push((
+                Name::new("GameTile"),
                 Sprite::from_atlas_image(
                     tile_texture.clone(),
                     TextureAtlas {
@@ -420,7 +446,7 @@ fn setup_map(
             ));
         }
     }
-    for (sprite, transform) in tilemap
+    for (_, sprite, transform) in tilemap
         .iter()
         .skip(LEVEL_1_WIDTH as usize / 2)
         .take(LEVEL_1_WIDTH as usize)
@@ -443,6 +469,7 @@ fn setup_map(
     commands.spawn((
         Spawner,
         SpawnTimer(Timer::from_seconds(2., TimerMode::Repeating)),
+        Name::new("GameSpawner"),
     ));
 }
 
@@ -463,6 +490,11 @@ fn setup_player(
     commands.spawn((
         Player,
         PlayerLevel::start(),
+        Health {
+            current: 100.,
+            max: 100.,
+        },
+        Name::new("GamePlayer"),
         Sprite::from_atlas_image(
             player_texture,
             TextureAtlas {
@@ -514,6 +546,24 @@ fn setup_player(
                     range: 500.,
                 },
                 Name::new("pistol")
+            ),
+            (
+                Text::new("HP:"),
+                Name::new("player_health_bar"),
+                TextFont {
+                    font: asset_server.load("fonts/unifont-17.0.02.otf"),
+                    font_size: 20.,
+                    ..default()
+                },
+                TextShadow {
+                    color: Color::BLACK,
+                    offset: Vec2::new(1., 1.)
+                },
+                Transform::from_xyz(
+                    0.,
+                    -PLAYER_SPRITE_SCALE * PLAYER_SPRITE_SIZE as f32 / 2.,
+                    1.1
+                )
             )
         ],
     ));
@@ -522,7 +572,7 @@ fn setup_player(
 fn setup_top_ui(mut commands: Commands, asset_server: Res<AssetServer>) {
     let font = asset_server.load("fonts/unifont-17.0.02.otf");
     commands.spawn((
-        Name::new("top_ui"),
+        Name::new("GameTopUI"),
         Node {
             top: px(20),
             left: px(20),
@@ -564,7 +614,7 @@ fn update_top_ui(
     mut text_query: Query<(&mut Text, &Name)>,
 ) {
     for (name, children) in top_ui_query {
-        if name.as_str() != "top_ui" {
+        if name.as_str() != "GameTopUI" {
             return;
         }
 
@@ -755,6 +805,7 @@ fn chicken_spawner(
 
             commands.spawn((
                 Chicken,
+                Damage { damage: 1. },
                 Health {
                     max: 10.0,
                     current: 10.0,
@@ -1021,5 +1072,49 @@ fn pickup_magnet_system(
 
         *velocity =
             LinearVelocity(direction * (EXP_MAGNET_SPEED / distance.powi(2)).clamp(300., 1500.));
+    }
+}
+
+fn player_damage_system(
+    mut collision_events: MessageReader<CollisionStart>,
+    player_collider: Single<Entity, (With<EnemySensor>, With<Collider>)>,
+    mut player_hp: Single<&mut Health, With<Player>>,
+    enemy_collider_query: Query<(Entity, &Damage), (With<Chicken>, With<Collider>)>,
+    mut game_state: ResMut<NextState<GameState>>,
+) {
+    for ev in collision_events.read() {
+        let CollisionStart {
+            collider1,
+            collider2,
+            ..
+        } = *ev;
+        let enemye = if *player_collider == collider1 && enemy_collider_query.get(collider2).is_ok()
+        {
+            collider2
+        } else if *player_collider == collider2 && enemy_collider_query.get(collider1).is_ok() {
+            collider1
+        } else {
+            continue;
+        };
+
+        player_hp.current -= enemy_collider_query.get(enemye).unwrap().1.damage;
+        if player_hp.current <= 0. {
+            game_state.set(GameState::Menu);
+        }
+    }
+}
+
+fn player_health_bar_system(
+    player_hp: Single<(&Health, Entity), With<Player>>,
+    mut player_hp_bar: Single<(&mut Text, &ChildOf)>,
+) {
+    log::info!(
+        "player {} - player as parent {}",
+        player_hp.1,
+        player_hp_bar.1.parent()
+    );
+    if player_hp_bar.1.parent() == player_hp.1 {
+        log::info!("update hp");
+        player_hp_bar.0.0 = format!("HP: [{:.2}]", player_hp.0.current)
     }
 }
