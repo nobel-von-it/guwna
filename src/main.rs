@@ -4,6 +4,7 @@ use std::hint::unreachable_unchecked;
 use avian2d::prelude::*;
 use bevy::{
     audio::Volume,
+    ecs::relationship::Relationship,
     log::{self, LogPlugin},
     prelude::*,
     window::WindowResolution,
@@ -38,16 +39,19 @@ const PLAYER_SPRITE_SCALE: f32 = 4.;
 const PLAYER_SPEED: f32 = 200.;
 const PLAYER_COLLIDER_RADIUS: f32 = 3.5;
 const PLAYER_COLLISION_LAYER: u32 = 0;
+const PLAYER_PICKUP_COLLIDER_RADIUS: f32 = PLAYER_COLLIDER_RADIUS * 5.;
+const PLAYER_PICKUP_COLLISION_LAYER: u32 = 1;
 
 const CHICKEN_SPEED: f32 = 100.;
 const CHICKEN_COLLIDER_RADIUS: f32 = 3.;
-const CHICKEN_COLLISION_LAYER: u32 = 1;
+const CHICKEN_COLLISION_LAYER: u32 = 2;
 
 const BULLET_COLLIDER_RADIUS: f32 = 0.5;
-const BULLET_COLLISION_LAYER: u32 = 2;
+const BULLET_COLLISION_LAYER: u32 = 3;
 
+const EXP_MAGNET_SPEED: f32 = 500.;
 const EXP_COLLIDER_RADIUS: f32 = 1.;
-const EXP_COLLISION_LAYER: u32 = 3;
+const EXP_COLLISION_LAYER: u32 = 4;
 
 #[derive(Resource)]
 struct MusicPlayer {
@@ -84,6 +88,14 @@ enum MainMenuButton {
 
 #[derive(Component)]
 struct Player;
+
+#[derive(Component)]
+struct PlayerExp(u64);
+impl PlayerExp {
+    fn start() -> Self {
+        Self(0)
+    }
+}
 
 #[derive(Component)]
 struct RangeWeapon {
@@ -128,6 +140,15 @@ struct Chicken;
 
 #[derive(Component)]
 struct Experience(u32);
+
+#[derive(Component)]
+struct MagnetPull;
+
+#[derive(Component)]
+struct EnemySensor;
+
+#[derive(Component)]
+struct ExpSensor;
 
 fn main() {
     App::new()
@@ -176,6 +197,12 @@ fn main() {
                 update_top_ui
                     .after(player_movement)
                     .after(camera_zoom_handle),
+                check_pickup_collisions,
+                // pickup_stay_system.after(check_pickup_collisions),
+                pickup_magnet_system.after(check_pickup_collisions),
+                pickup_gain_system
+                    .after(check_pickup_collisions)
+                    .after(pickup_magnet_system),
             )
                 .run_if(in_state(GameState::Game)),
         )
@@ -401,6 +428,7 @@ fn setup_player(
 
     commands.spawn((
         Player,
+        PlayerExp::start(),
         Sprite::from_atlas_image(
             player_texture,
             TextureAtlas {
@@ -420,21 +448,40 @@ fn setup_player(
         animation_indices,
         AnimationTimer(Timer::from_seconds(0.15, TimerMode::Repeating)),
         RigidBody::Kinematic,
-        Collider::circle(PLAYER_COLLIDER_RADIUS),
-        Sensor,
-        CollisionLayers::new(
-            LayerMask(1 << PLAYER_COLLISION_LAYER),
-            LayerMask(1 << CHICKEN_COLLISION_LAYER),
-        ),
-        children![(
-            RangeWeapon {
-                fire_timer: Timer::from_seconds(0.5, TimerMode::Repeating),
-                damage: 7.,
-                projectile_speed: 800.,
-                range: 500.,
-            },
-            Name::new("pistol")
-        )],
+        CollisionEventsEnabled,
+        children![
+            (
+                EnemySensor,
+                Name::new("EnemySensor"),
+                Collider::circle(PLAYER_COLLIDER_RADIUS),
+                Sensor,
+                CollisionLayers::new(
+                    LayerMask(1 << PLAYER_COLLISION_LAYER),
+                    LayerMask((1 << CHICKEN_COLLISION_LAYER) | (1 << EXP_COLLISION_LAYER))
+                ),
+                CollisionEventsEnabled
+            ),
+            (
+                ExpSensor,
+                Name::new("ExpSensor"),
+                Collider::circle(PLAYER_PICKUP_COLLIDER_RADIUS),
+                Sensor,
+                CollisionLayers::new(
+                    LayerMask(1 << PLAYER_PICKUP_COLLISION_LAYER),
+                    LayerMask(1 << EXP_COLLISION_LAYER)
+                ),
+                CollisionEventsEnabled
+            ),
+            (
+                RangeWeapon {
+                    fire_timer: Timer::from_seconds(0.5, TimerMode::Repeating),
+                    damage: 7.,
+                    projectile_speed: 800.,
+                    range: 500.,
+                },
+                Name::new("pistol")
+            )
+        ],
     ));
 }
 
@@ -453,7 +500,8 @@ fn setup_top_ui(mut commands: Commands, asset_server: Res<AssetServer>) {
         children![
             top_ui_text("position:", "pos_ui", &font),
             top_ui_text("zoom:", "zoom_ui", &font),
-            top_ui_text("enemies count:", "enemies_count_ui", &font)
+            top_ui_text("enemies count:", "enemies_count_ui", &font),
+            top_ui_text("exp:", "exp_ui", &font)
         ],
     ));
 }
@@ -472,7 +520,7 @@ fn top_ui_text<'a>(label: &'a str, name: &'a str, font: &Handle<Font>) -> impl B
 
 fn update_top_ui(
     top_ui_query: Query<(&Name, &Children), (Without<Button>, With<Node>)>,
-    player_position: Single<&Transform, With<Player>>,
+    player_position: Single<(&Transform, &PlayerExp), With<Player>>,
     camera_transform: Single<&Transform, With<Camera2d>>,
     chicken_query: Query<&Transform, (With<Chicken>, Without<Player>)>,
     mut text_query: Query<(&mut Text, &Name)>,
@@ -488,13 +536,14 @@ fn update_top_ui(
                 "pos_ui" => {
                     text.0 = format!(
                         "position: x[{:.2}] y[{:.2}]",
-                        player_position.translation.x, player_position.translation.y
+                        player_position.0.translation.x, player_position.0.translation.y
                     )
                 }
                 "zoom_ui" => text.0 = format!("zoom: [{:.2}]", camera_transform.scale.x),
                 "enemies_count_ui" => {
                     text.0 = format!("enemies count: [{}]", chicken_query.count())
                 }
+                "exp_ui" => text.0 = format!("exp: [{}]", player_position.1.0),
                 _ => {}
             }
         }
@@ -791,6 +840,7 @@ fn shooting_system(
                 damage: weapon.damage,
             },
             ProjectileLifetime(Timer::from_seconds(3., TimerMode::Once)),
+            LockedAxes::ROTATION_LOCKED,
             CollisionEventsEnabled,
         ));
     }
@@ -822,8 +872,6 @@ fn shooting_damage_system(
         ..
     } in collision_events.read()
     {
-        log::info!("col1: {}", collider1);
-        log::info!("col2: {}", collider2);
         let (pe, che) = if projectile_query.get(*collider1).is_ok() {
             (*collider1, *collider2)
         } else if projectile_query.get(*collider2).is_ok() {
@@ -847,12 +895,88 @@ fn shooting_damage_system(
                     Collider::circle(3.),
                     CollisionLayers::new(
                         LayerMask(1 << EXP_COLLISION_LAYER),
-                        LayerMask(1 << PLAYER_COLLISION_LAYER),
+                        LayerMask(
+                            (1 << PLAYER_PICKUP_COLLISION_LAYER) | (1 << PLAYER_COLLISION_LAYER),
+                        ),
                     ),
                     CollisionEventsEnabled,
+                    GravityScale(0.),
+                    LinearVelocity::ZERO,
                 ));
             }
         }
         commands.entity(pe).despawn();
+    }
+}
+
+fn check_pickup_collisions(
+    mut commands: Commands,
+    mut collision_evnts: MessageReader<CollisionStart>,
+    pickup_sensor: Single<Entity, With<ExpSensor>>,
+    exp_query: Query<&Experience>,
+) {
+    for ev in collision_evnts.read() {
+        let CollisionStart {
+            collider1,
+            collider2,
+            ..
+        } = *ev;
+        let expe = if *pickup_sensor == collider1 && exp_query.get(collider2).is_ok() {
+            collider2
+        } else if *pickup_sensor == collider2 && exp_query.get(collider1).is_ok() {
+            collider1
+        } else {
+            continue;
+        };
+        commands.entity(expe).insert(MagnetPull);
+    }
+}
+
+fn pickup_gain_system(
+    mut commands: Commands,
+    mut collision_events: MessageReader<CollisionStart>,
+    mut player_exp: Single<&mut PlayerExp, With<Player>>,
+    player_collider: Single<Entity, With<EnemySensor>>,
+    exp_query: Query<&Experience>,
+) {
+    for ev in collision_events.read() {
+        let CollisionStart {
+            collider1,
+            collider2,
+            ..
+        } = *ev;
+        let expe = if *player_collider == collider1 && exp_query.get(collider2).is_ok() {
+            collider2
+        } else if *player_collider == collider2 && exp_query.get(collider1).is_ok() {
+            collider1
+        } else {
+            continue;
+        };
+
+        player_exp.0 += exp_query.get(expe).unwrap().0 as u64;
+        commands.entity(expe).despawn();
+    }
+}
+
+// fn pickup_stay_system(
+//     mut exp_query: Query<&mut LinearVelocity, (With<Experience>, Without<MagnetPull>)>,
+// ) {
+//     for mut velocity in &mut exp_query {
+//         *velocity = LinearVelocity(Vec2::ZERO)
+//     }
+// }
+
+fn pickup_magnet_system(
+    player_collision: Single<&GlobalTransform, With<EnemySensor>>,
+    mut exp_query: Query<(&GlobalTransform, &mut LinearVelocity), With<MagnetPull>>,
+) {
+    let player_pos = player_collision.translation().truncate();
+    for (exp_gt, mut velocity) in &mut exp_query {
+        let exp_pos = exp_gt.translation().truncate();
+        let direction = (player_pos - exp_pos).normalize();
+        let distance = player_pos.distance(exp_pos);
+
+        *velocity =
+            LinearVelocity(direction * (EXP_MAGNET_SPEED / distance.powi(2)).clamp(300., 1500.));
     }
 }
